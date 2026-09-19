@@ -16,6 +16,12 @@ import { Rectangle } from './Rectangle'
 import type { Renderable } from './Renderable'
 import type { TextOptions } from './Text'
 import { Text } from './Text'
+import type { WebGLResources } from './webgl'
+import {
+  createTransformMatrix,
+  multiplyMat3,
+  WebGLResources as WebGLResourcesImpl,
+} from './webgl'
 
 const defaultGeometricOptions: GeometricOptions = {
   fill: null,
@@ -53,8 +59,8 @@ export type RenderMode =
   | 'c2d'
   /** Svg rendering format */
   | 'svg'
-// TODO: implement webgl
-// | 'webgl'
+  /** WebGL2 rendering format */
+  | 'webgl2'
 
 export interface CanvasOptions<R extends RenderMode> {
   width?: number
@@ -68,6 +74,8 @@ export class Canvas<R extends RenderMode> {
   children: Renderable[]
   element: HTMLCanvasElement | SVGElement
   ctx?: CanvasRenderingContext2D
+  gl?: WebGL2RenderingContext
+  glResources?: WebGLResources
   /** Wrapping <g> used in SVG mode; transforms and children are applied to this, not the root <svg> See https://developer.mozilla.org/en-US/docs/Web/SVG/Reference/Attribute/transform#elements */
   private svgGroup?: SVGGElement
   private transformMatrix: DOMMatrix = new DOMMatrix()
@@ -111,7 +119,11 @@ export class Canvas<R extends RenderMode> {
     readonly height: number,
     readonly renderMode: R,
   ) {
-    if (renderMode === 'svg') {
+    if (renderMode === 'webgl2') {
+      const element = document.createElement('canvas')
+      this.element = element
+      this.setupWebGL2(element)
+    } else if (renderMode === 'svg') {
       this.element = document.createElementNS(
         'http://www.w3.org/2000/svg',
         'svg',
@@ -140,9 +152,28 @@ export class Canvas<R extends RenderMode> {
     this.ctx = ctx!
   }
 
-  setCanvas(this: Canvas<'c2d'>, element: HTMLCanvasElement) {
+  private setupWebGL2(element: HTMLCanvasElement) {
+    element.setAttribute('width', this.width.toString())
+    element.setAttribute('height', this.height.toString())
+    const gl = element.getContext('webgl2', {
+      premultipliedAlpha: false,
+    })
+    if (gl === null) throw Error('No WebGL2 context supported')
+    this.gl = gl!
+
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+
+    this.glResources = new WebGLResourcesImpl(gl, this.width, this.height)
+  }
+
+  setCanvas(this: Canvas<'c2d' | 'webgl2'>, element: HTMLCanvasElement) {
     this.element = element
-    this.setupCanvas(element)
+    if (this.renderMode === 'webgl2') {
+      this.setupWebGL2(element)
+    } else {
+      this.setupCanvas(element)
+    }
   }
 
   clear() {
@@ -157,6 +188,12 @@ export class Canvas<R extends RenderMode> {
 
       this.ctx.restore()
     }
+
+    if (this.gl) {
+      this.gl.clearColor(0, 0, 0, 0)
+      this.gl.clear(this.gl.COLOR_BUFFER_BIT)
+    }
+
     this.children = []
     if (this.ctx) this.ctx.clearRect(0, 0, this.width, this.height)
   }
@@ -384,6 +421,24 @@ export class Canvas<R extends RenderMode> {
 
   /** Draw to canvas */
   draw() {
+    if (this.renderMode === 'webgl2') {
+      const gl = this.gl!
+      const resources = this.glResources!
+
+      // Compute base matrix = projection × canvas transform
+      const { a, b, c, d, e, f } = this.transformMatrix
+      const canvasMat = createTransformMatrix(a, b, c, d, e, f)
+      const baseMatrix = multiplyMat3(resources.projectionMatrix, canvasMat)
+
+      resources.colorShader.use(gl)
+
+      for (const child of this.children) {
+        if (!child._dirty) continue
+        child._webgl(gl, resources, baseMatrix)
+      }
+      return
+    }
+
     // return as svg when no canvas context
     if (!this.ctx) {
       const target = this.svgGroup ?? this.element
@@ -472,6 +527,8 @@ export class Canvas<R extends RenderMode> {
   private applyTransform() {
     if (this.ctx) {
       this.ctx.setTransform(this.transformMatrix)
+    } else if (this.gl) {
+      // WebGL transforms are handled in draw() via the matrix uniform
     } else if (this.svgGroup) {
       const { a, b, c, d, e, f } = this.transformMatrix
       this.svgGroup.setAttribute(

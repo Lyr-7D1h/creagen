@@ -7,6 +7,13 @@ import * as Math from '../math'
 import type { FlatBounds } from '../types'
 import type { GeometricOptions } from './Geometry'
 import { Geometry } from './Geometry'
+import {
+  type WebGLResources,
+  createRotationMatrix,
+  createTextureFromCanvas,
+  drawTexturedQuad,
+  multiplyMat3,
+} from './webgl'
 
 export interface PathOptions extends GeometricOptions {
   /** Connect the first point with the last point */
@@ -276,6 +283,127 @@ export class Path extends Geometry<PathOptions> {
         ctx.stroke(path)
       }
     }
+  }
+
+  private _glTexture: WebGLTexture | null = null
+  private _glTextureWidth = 0
+  private _glTextureHeight = 0
+
+  _webgl(
+    gl: WebGL2RenderingContext,
+    resources: WebGLResources,
+    matrix: Float32Array,
+  ) {
+    this._dirty = false
+
+    // Determine total bounds across all segments
+    if (this._segments.length === 0) return
+
+    // Find the bounding box of all points
+    const allPoints = this.points()
+    if (allPoints.length === 0) return
+
+    let minX = Infinity
+    let minY = Infinity
+    let maxX = -Infinity
+    let maxY = -Infinity
+
+    // Add padding for stroke width tension
+    const maxStroke = this._segments.reduce(
+      (max, s) => Math.max(max, s.options.strokeWidth),
+      0,
+    )
+    const padding = Math.max(10, maxStroke * 2)
+
+    for (const p of allPoints) {
+      minX = Math.min(minX, p.x)
+      minY = Math.min(minY, p.y)
+      maxX = Math.max(maxX, p.x)
+      maxY = Math.max(maxY, p.y)
+    }
+
+    const bboxW = Math.max(1, maxX - minX + padding * 2)
+    const bboxH = Math.max(1, maxY - minY + padding * 2)
+
+    // Re-render texture if needed
+    if (
+      !this._glTexture ||
+      this._glTextureWidth !== bboxW ||
+      this._glTextureHeight !== bboxH
+    ) {
+      // Clean up old texture
+      if (this._glTexture) {
+        gl.deleteTexture(this._glTexture)
+        this._glTexture = null
+      }
+
+      // Create offscreen canvas at the bounding box size
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.ceil(bboxW)
+      canvas.height = Math.ceil(bboxH)
+      this._glTextureWidth = Math.ceil(bboxW)
+      this._glTextureHeight = Math.ceil(bboxH)
+
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+
+      // Transform to account for padding offset
+      ctx.save()
+      ctx.translate(-minX + padding, -minY + padding)
+
+      // Render each segment
+      for (const segment of this._segments) {
+        if (segment.points.length === 0) continue
+
+        const svgPathData = svgPath(segment)
+        if (!svgPathData) continue
+
+        const path = new Path2D(svgPathData)
+
+        ctx.lineWidth = segment.options.strokeWidth
+        ctx.strokeStyle = segment.options.stroke.hex()
+
+        if (segment.options.fill) {
+          ctx.save()
+          ctx.fillStyle = segment.options.fill.hex()
+          ctx.globalAlpha = segment.options.fillOpacity
+          ctx.fill(path)
+          ctx.restore()
+        }
+
+        if (segment.options.strokeWidth > 0) {
+          ctx.stroke(path)
+        }
+      }
+
+      ctx.restore()
+
+      this._glTexture = createTextureFromCanvas(gl, canvas)
+    }
+
+    if (!this._glTexture) return
+
+    // Build local matrix: base × rotation (if any)
+    let localMatrix = matrix
+    if (this.options.rotation !== 0) {
+      const cx = (minX + maxX) / 2
+      const cy = (minY + maxY) / 2
+      const rotMat = createRotationMatrix(this.options.rotation, cx, cy)
+      localMatrix = multiplyMat3(matrix, rotMat)
+    }
+
+    resources.textureShader.use(gl)
+
+    drawTexturedQuad(
+      gl,
+      resources.textureShader,
+      this._glTexture,
+      minX - padding,
+      minY - padding,
+      bboxW,
+      bboxH,
+      localMatrix,
+    )
   }
 }
 

@@ -1,5 +1,6 @@
 import type { Color } from '../Color'
 import { Renderable } from './Renderable'
+import { colorToRGBA } from './webgl'
 
 export interface GeometricOptions {
   fill: Color | null
@@ -87,5 +88,24 @@ export abstract class Geometry<
         ctx.stroke(path)
       }
     }
+  }
+
+  /** Returns the fill color rgba if fill is set, or stroke color rgba otherwise */
+  _getWebglColor(): [number, number, number, number] {
+    const color = this.options.fill || this.options.stroke
+    return colorToRGBA(color)
+  }
+
+  /** Returns the fill color rgba (including opacity), or null if no fill */
+  _getWebglFillColor(): [number, number, number, number] | null {
+    if (!this.options.fill) return null
+    const [r, g, b] = colorToRGBA(this.options.fill)
+    return [r, g, b, this.options.fillOpacity]
+  }
+
+  /** Returns the stroke color rgba, or null if no stroke */
+  _getWebglStrokeColor(): [number, number, number, number] | null {
+    if (this.options.strokeWidth <= 0) return null
+    return colorToRGBA(this.options.stroke)
   }
 }

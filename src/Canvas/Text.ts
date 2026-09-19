@@ -1,6 +1,13 @@
 import { CREAGEN_PRECISION } from '../constants'
 import type { GeometricOptions } from './Geometry'
 import { Geometry } from './Geometry'
+import {
+  type WebGLResources,
+  createRotationMatrix,
+  createTextureFromCanvas,
+  drawTexturedQuad,
+  multiplyMat3,
+} from './webgl'
 
 export interface TextOptions extends GeometricOptions {
   fontFamily: string
@@ -218,6 +225,8 @@ export class Text extends Geometry<TextOptions> {
     return element
   }
 
+  private _glTexture: WebGLTexture | null = null
+
   override _canvas(ctx: CanvasRenderingContext2D) {
     this._dirty = false
     ctx.save()
@@ -249,5 +258,116 @@ export class Text extends Geometry<TextOptions> {
     }
 
     ctx.restore()
+  }
+
+  _webgl(
+    gl: WebGL2RenderingContext,
+    resources: WebGLResources,
+    matrix: Float32Array,
+  ) {
+    this._dirty = false
+
+    // Render text to an offscreen canvas, then use as texture
+    const font = buildFont(this.options)
+    const measure = (value: string) => {
+      const m = measureTextSvg(font, value)
+      return m
+    }
+    const lines = wrapTextLines(this.value, this.options.maxWidth, measure)
+    const lineHeightPx = this.options.lineHeight * this.options.fontSize
+
+    // Calculate total text dimensions
+    const maxLineWidth = lines.reduce(
+      (max, line) => Math.max(max, measure(line)),
+      0,
+    )
+    if (maxLineWidth === 0) return
+    const totalHeight = Math.max(lines.length, 1) * lineHeightPx
+
+    // Use a ceiling to avoid sub-pixel texture sizes
+    const texWidth = Math.ceil(maxLineWidth)
+    const texHeight = Math.ceil(totalHeight)
+
+    // Create or reuse offscreen canvas
+    const offscreen = document.createElement('canvas')
+    offscreen.width = texWidth
+    offscreen.height = texHeight
+    const ctx = offscreen.getContext('2d')
+    if (!ctx) return
+
+    ctx.font = font
+    ctx.textAlign = this.options.textAlign
+    ctx.textBaseline = this.options.textBaseline
+
+    // Draw text onto offscreen canvas
+    for (let i = 0; i < lines.length; i++) {
+      const y = i * lineHeightPx
+      if (this.options.fill) {
+        ctx.fillStyle = this.options.fill.hex()
+        ctx.fillText(lines[i], 0, y, this.options.maxWidth ?? undefined)
+      }
+      if (this.options.strokeWidth > 0 && this.options.stroke) {
+        ctx.strokeStyle = this.options.stroke.hex()
+        ctx.strokeText(lines[i], 0, y, this.options.maxWidth ?? undefined)
+      }
+    }
+
+    // Create or update WebGL texture
+    if (this._glTexture) {
+      gl.deleteTexture(this._glTexture)
+    }
+    this._glTexture = createTextureFromCanvas(gl, offscreen)
+
+    if (!this._glTexture) return
+
+    // Build local matrix: base × rotation (if any)
+    let localMatrix = matrix
+    if (this.options.rotation !== 0) {
+      const rotMat = createRotationMatrix(this.options.rotation, this.x, this.y)
+      localMatrix = multiplyMat3(matrix, rotMat)
+    }
+
+    resources.textureShader.use(gl)
+
+    // Calculate x offset based on text alignment
+    let offsetX = this.x
+    if (this.options.textAlign === 'center') {
+      offsetX = this.x - maxLineWidth / 2
+    } else if (
+      this.options.textAlign === 'right' ||
+      this.options.textAlign === 'end'
+    ) {
+      offsetX = this.x - maxLineWidth
+    }
+
+    // Calculate y offset based on text baseline
+    let offsetY = this.y
+    if (
+      this.options.textBaseline === 'bottom' ||
+      this.options.textBaseline === 'ideographic'
+    ) {
+      offsetY = this.y - totalHeight
+    } else if (this.options.textBaseline === 'middle') {
+      offsetY = this.y - totalHeight / 2
+    } else if (
+      this.options.textBaseline === 'hanging' ||
+      this.options.textBaseline === 'top'
+    ) {
+      // keep as is (top-aligned)
+    } else {
+      // 'alphabetic' - roughly 80% of text height is below baseline
+      offsetY = this.y - totalHeight * 0.8
+    }
+
+    drawTexturedQuad(
+      gl,
+      resources.textureShader,
+      this._glTexture,
+      offsetX,
+      offsetY,
+      maxLineWidth,
+      totalHeight,
+      localMatrix,
+    )
   }
 }

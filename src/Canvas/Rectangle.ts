@@ -1,5 +1,14 @@
 import type { GeometricOptions } from './Geometry'
 import { Geometry } from './Geometry'
+import {
+  type WebGLResources,
+  colorToRGBA,
+  createRotationMatrix,
+  drawTriangles,
+  multiplyMat3,
+  rectFillVertices,
+  rectStrokeVertices,
+} from './webgl'
 
 export type RectangleOptions = GeometricOptions
 
@@ -62,6 +71,48 @@ export class Rectangle extends Geometry<RectangleOptions> {
 
     if (this.options.rotation !== 0) {
       ctx.restore()
+    }
+  }
+
+  _webgl(
+    gl: WebGL2RenderingContext,
+    resources: WebGLResources,
+    matrix: Float32Array,
+  ) {
+    this._dirty = false
+
+    // Build local matrix: base × rotation (if any)
+    let localMatrix = matrix
+    if (this.options.rotation !== 0) {
+      const cx = this.x + this.width / 2
+      const cy = this.y + this.height / 2
+      const rotMat = createRotationMatrix(this.options.rotation, cx, cy)
+      localMatrix = multiplyMat3(matrix, rotMat)
+    }
+
+    resources.colorShader.use(gl)
+
+    if (this.options.fill) {
+      const fillColor = colorToRGBA(this.options.fill)
+      fillColor[3] = this.options.fillOpacity
+      const vertices = rectFillVertices(this.x, this.y, this.width, this.height)
+      drawTriangles(gl, resources.colorShader, vertices, fillColor, localMatrix)
+    } else {
+      const strokeColor = colorToRGBA(this.options.stroke)
+      const vertices = rectStrokeVertices(
+        this.x,
+        this.y,
+        this.width,
+        this.height,
+        this.options.strokeWidth,
+      )
+      drawTriangles(
+        gl,
+        resources.colorShader,
+        vertices,
+        strokeColor,
+        localMatrix,
+      )
     }
   }
 }
